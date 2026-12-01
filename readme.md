@@ -4,6 +4,11 @@
 
 Enterprise Blueprints is a repository of architectural references designed to integrate Kasten by Veeam with leading data services operators.
 
+> **IBM Maximo has moved.** The Maximo Application Suite blueprints and procedures (MongoCE, MAS Core,
+> Manage, DB2u and full DR) are now in
+> [kastenhq/blueprint-ai — maximo-example](https://github.com/kastenhq/blueprint-ai/tree/main/maximo-example).
+> This repository is now dedicated to Kasten operations.
+
 ## Motivation
 
 Migrating databases to Kubernetes offers numerous benefits, including:
