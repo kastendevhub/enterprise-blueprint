@@ -1,0 +1,118 @@
+###############################################################################
+# CronJob that evaluates the Kasten alerting rules every 5 minutes and prints
+# the firing alerts, for monitoring tools that do not speak Prometheus.
+# See readme.md. The script itself is in the ConfigMap kasten-alerts-script:
+#   oc create configmap kasten-alerts-script -n kasten-io \
+#     --from-file=kasten-alerts.sh --dry-run=client -o yaml | oc apply -f -
+###############################################################################
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kasten-alerts
+  namespace: kasten-io
+---
+# kasten-deployment-down is the only rule that reads the Kubernetes API.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kasten-alerts
+  namespace: kasten-io
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kasten-alerts
+  namespace: kasten-io
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kasten-alerts
+subjects:
+- kind: ServiceAccount
+  name: kasten-alerts
+  namespace: kasten-io
+---
+# Only used to detect the cluster name when CLUSTER_NAME is empty.
+# Not needed if you set CLUSTER_NAME (recommended).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kasten-alerts-cluster-name
+rules:
+- apiGroups: ["config.openshift.io"]
+  resources: ["infrastructures"]
+  resourceNames: ["cluster"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kasten-alerts-cluster-name
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kasten-alerts-cluster-name
+subjects:
+- kind: ServiceAccount
+  name: kasten-alerts
+  namespace: kasten-io
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: kasten-alerts
+  namespace: kasten-io
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 240
+      template:
+        metadata:
+          labels:
+            app: kasten-alerts
+        spec:
+          serviceAccountName: kasten-alerts
+          restartPolicy: Never
+          containers:
+          - name: kasten-alerts
+            # OpenShift "tools" image: bash, oc, kubectl, curl and jq.
+            # If the internal registry is disabled, use the image it points to:
+            #   oc get istag -n openshift tools:latest -o jsonpath='{.image.dockerImageReference}'
+            image: image-registry.openshift-image-registry.svc:5000/openshift/tools:latest
+            command: ["/bin/bash", "/scripts/kasten-alerts.sh"]
+            env:
+            - name: CLUSTER_NAME
+              value: ""            # set it, e.g. "prod-paris-01"; empty = detected from the API URL
+            - name: OUTPUT_FORMAT
+              value: json          # json or text
+            - name: PROMETHEUS_URL
+              value: http://prometheus-server.kasten-io.svc/k10/prometheus
+            resources:
+              requests:
+                cpu: 10m
+                memory: 32Mi
+              limits:
+                memory: 128Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              runAsNonRoot: true
+              capabilities:
+                drop: ["ALL"]
+              seccompProfile:
+                type: RuntimeDefault
+            volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+          volumes:
+          - name: scripts
+            configMap:
+              name: kasten-alerts-script
