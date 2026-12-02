@@ -1,0 +1,67 @@
+# Test application for the kasten-failed-action alert: a healthy deployment whose
+# backup always fails (its blueprint exits 1). See "Trigger a test alert" in readme.md.
+# Delete everything after the test:
+#   oc delete policy kasten-fail-demo-backup blueprint kasten-fail-demo-bp -n kasten-io
+#   oc delete ns kasten-fail-demo
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kasten-fail-demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: always-fail
+  namespace: kasten-fail-demo
+  annotations:
+    # every backup of this deployment runs the failing blueprint below
+    kanister.kasten.io/blueprint: kasten-fail-demo-bp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: always-fail
+  template:
+    metadata:
+      labels:
+        app: always-fail
+    spec:
+      containers:
+        - name: app
+          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          command: ["sleep", "infinity"]
+---
+apiVersion: cr.kanister.io/v1alpha1
+kind: Blueprint
+metadata:
+  name: kasten-fail-demo-bp
+  namespace: kasten-io
+actions:
+  backup:
+    phases:
+      - func: KubeTask
+        name: failOnPurpose
+        args:
+          namespace: "{{ .Deployment.Namespace }}"
+          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          command:
+            - sh
+            - -c
+            - echo "kasten-fail-demo - this backup fails on purpose to test the alerts"; exit 1
+---
+apiVersion: config.kio.kasten.io/v1alpha1
+kind: Policy
+metadata:
+  name: kasten-fail-demo-backup
+  namespace: kasten-io
+spec:
+  comment: Fails on purpose, to test the kasten-failed-action alert
+  frequency: '@onDemand'
+  actions:
+    - action: backup
+  selector:
+    matchExpressions:
+      - key: k10.kasten.io/appNamespace
+        operator: In
+        values:
+          - kasten-fail-demo

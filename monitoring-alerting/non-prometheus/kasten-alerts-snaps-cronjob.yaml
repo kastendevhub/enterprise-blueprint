@@ -1,0 +1,100 @@
+###############################################################################
+# CronJob for kasten-alerts-snaps.sh: a report on the Kasten snapshots and
+# restore points every 5 minutes, plus the kasten-failed-action alert.
+# See readme.md. The script is in the ConfigMap kasten-alerts-snaps-script:
+#   oc create configmap kasten-alerts-snaps-script -n kasten-io \
+#     --from-file=kasten-alerts-snaps.sh --dry-run=client -o yaml | oc apply -f -
+###############################################################################
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kasten-alerts-snaps
+  namespace: kasten-io
+---
+# Read-only: list the VolumeSnapshots in all namespaces (the script only asks
+# for the ones with the label kasten_io_jobid), and read the cluster name.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kasten-alerts-snaps
+rules:
+- apiGroups: ["snapshot.storage.k8s.io"]
+  resources: ["volumesnapshots"]
+  verbs: ["list"]
+# Only used when CLUSTER_NAME is empty.
+- apiGroups: ["config.openshift.io"]
+  resources: ["infrastructures"]
+  resourceNames: ["cluster"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kasten-alerts-snaps
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kasten-alerts-snaps
+subjects:
+- kind: ServiceAccount
+  name: kasten-alerts-snaps
+  namespace: kasten-io
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: kasten-alerts-snaps
+  namespace: kasten-io
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 240
+      template:
+        metadata:
+          labels:
+            app: kasten-alerts-snaps
+            # The Kasten NetworkPolicy access-k10-services lets the pods with
+            # this label reach port 8000 of the Kasten services (dashboardbff).
+            access-k10-services: allowed
+        spec:
+          serviceAccountName: kasten-alerts-snaps
+          restartPolicy: Never
+          containers:
+          - name: kasten-alerts-snaps
+            # OpenShift "tools" image: bash, oc, kubectl, curl and jq (see kasten-alerts-cronjob.yaml).
+            image: image-registry.openshift-image-registry.svc:5000/openshift/tools:latest
+            command: ["/bin/bash", "/scripts/kasten-alerts-snaps.sh"]
+            env:
+            - name: CLUSTER_NAME
+              value: ""            # set it, e.g. "prod-paris-01"; empty = detected from the API URL
+            - name: OUTPUT_FORMAT
+              value: json          # json or text
+            - name: PROMETHEUS_URL
+              value: http://prometheus-server.kasten-io.svc/k10/prometheus
+            - name: DASHBOARDBFF_URL
+              value: http://dashboardbff-svc.kasten-io.svc:8000/v0
+            resources:
+              requests:
+                cpu: 10m
+                memory: 32Mi
+              limits:
+                memory: 128Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              runAsNonRoot: true
+              capabilities:
+                drop: ["ALL"]
+              seccompProfile:
+                type: RuntimeDefault
+            volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+          volumes:
+          - name: scripts
+            configMap:
+              name: kasten-alerts-snaps-script
