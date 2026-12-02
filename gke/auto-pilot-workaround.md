@@ -42,11 +42,6 @@ These are the test conditions:
 - VolumeSnapshot CRDs and a `VolumeSnapshotClass`, installed by hand.
 - An S3-compatible export target.
 
-| Kasten | Export without the policy | Export with the policy |
-|---|---|---|
-| 9.0.7 | Failed (Warden denial, `topology.gke.io/zone`) | not tested |
-| 9.0.8 | Failed (same error) | **Complete** |
-
 ### Prerequisites
 
 - The cluster must serve `MutatingAdmissionPolicy` from `admissionregistration.k8s.io/v1`. To check:
