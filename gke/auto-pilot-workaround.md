@@ -50,7 +50,7 @@ These are the test conditions:
   kubectl api-resources --api-group=admissionregistration.k8s.io | grep -i mutatingadmissionpolicy
   ```
 
-  The policy was validated on GKE 1.36.4, and older versions were not tested. If the cluster doesn't serve this API, you can't use this workaround. A Kyverno policy or a custom mutating webhook that does the same rewrite should work instead, but neither was tested.
+  The policy was validated on GKE 1.36.4. GKE 1.35 and older don't serve this API. On those clusters, use the [Kyverno workaround](#workaround-for-clusters-without-mutatingadmissionpolicy-kyverno) instead.
 - You need permission to create the cluster-scoped `MutatingAdmissionPolicy` and `MutatingAdmissionPolicyBinding`, which normally means cluster-admin.
 - The policy assumes Kasten runs in the `kasten-io` namespace. If yours runs elsewhere, change `kasten-io` in the `matchConditions` expression.
 
@@ -160,6 +160,120 @@ kubectl delete mutatingadmissionpolicy k10-autopilot-zone-key
 ```
 
 Delete the binding first, so that the policy stops applying right away. After removal, exports on Autopilot fail again until the fix is in the product.
+
+## Workaround for clusters without MutatingAdmissionPolicy (Kyverno)
+
+GKE 1.35 and older don't serve `MutatingAdmissionPolicy`. Applying the policy above there fails with `no matches for kind "MutatingAdmissionPolicy" in version "admissionregistration.k8s.io/v1"`. On those clusters, Kyverno can do the same rewrite through its own mutating webhook.
+
+Use Kyverno's **`MutatingPolicy`** (`policies.kyverno.io/v1`), not the classic `ClusterPolicy` (`kyverno.io/v1`). Kyverno 1.20 no longer accepts new or updated `ClusterPolicy` objects, and rejects them with `Kyverno v1.20 removed execution of legacy kyverno.io policy types`. `MutatingPolicy` uses the same CEL and JSONPatch syntax as the Kubernetes policy, but Kyverno enforces it, so the cluster doesn't need the Kubernetes API.
+
+### Validation
+
+These are the test conditions:
+- GKE Autopilot **1.35.8-gke.1796000** on the stable channel. Like the clusters described above, it doesn't serve `MutatingAdmissionPolicy`.
+- Kyverno 1.20.0, installed with Helm chart `kyverno/kyverno` 3.10.0 and default values.
+- Kasten 9.0.8.
+- A PD-CSI `standard-rwo` PVC and an S3-compatible export target.
+
+Results:
+- Without the policy, the export failed with the Warden `autogke-node-affinity-selector-limitation` denial.
+- With the policy, the export reached `Complete`, in two separate runs. The copy pod was created with key `topology.kubernetes.io/zone` and the original zone value.
+- With the policy in place, a pod in `kasten-io` without the `copy-vol-data-` prefix and with the same affinity was still rejected by Warden. This shows the policy doesn't touch other pods.
+
+### Prerequisites
+
+- Kyverno is installed and serves `policies.kyverno.io/v1` `MutatingPolicy`. To check:
+
+  ```bash
+  kubectl get crd mutatingpolicies.policies.kyverno.io -o jsonpath='{.spec.versions[*].name}'
+  ```
+
+  The output must include `v1`. Only Kyverno 1.20.0 was tested.
+- To install Kyverno:
+
+  ```bash
+  helm repo add kyverno https://kyverno.github.io/kyverno/
+  helm repo update kyverno
+  helm install kyverno kyverno/kyverno --version 3.10.0 -n kyverno --create-namespace
+  kubectl -n kyverno rollout status deploy/kyverno-admission-controller
+  ```
+
+- You need permission to create the cluster-scoped `MutatingPolicy`, which normally means cluster-admin.
+- The policy assumes Kasten runs in the `kasten-io` namespace. If yours runs elsewhere, change `kasten-io` in the `matchConditions` expression.
+
+### Deploy
+
+1. Save the following as `k10-autopilot-zone-key-kyverno.yaml`:
+
+   ```yaml
+   apiVersion: policies.kyverno.io/v1
+   kind: MutatingPolicy
+   metadata:
+     name: k10-autopilot-zone-key
+   spec:
+     autogen:
+       podControllers:
+         controllers: []
+     failurePolicy: Fail
+     reinvocationPolicy: Never
+     matchConstraints:
+       resourceRules:
+       - apiGroups: [""]
+         apiVersions: ["v1"]
+         operations: ["CREATE"]
+         resources: ["pods"]
+     matchConditions:
+     - name: k10-copy-vol-data-with-gke-zone-key
+       expression: >-
+         object.metadata.namespace == 'kasten-io' &&
+         has(object.metadata.generateName) &&
+         object.metadata.generateName.startsWith('copy-vol-data-') &&
+         has(object.spec.affinity) && has(object.spec.affinity.nodeAffinity) &&
+         has(object.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution) &&
+         object.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key == 'topology.gke.io/zone'
+     mutations:
+     - patchType: JSONPatch
+       jsonPatch:
+         expression: >-
+           [JSONPatch{op: "replace",
+             path: "/spec/affinity/nodeAffinity/requiredDuringSchedulingIgnoredDuringExecution/nodeSelectorTerms/0/matchExpressions/0/key",
+             value: "topology.kubernetes.io/zone"}]
+   ```
+
+   `autogen.podControllers.controllers: []` stops Kyverno from also generating rules for Deployments, Jobs and other controllers. Kasten creates the copy pod directly, so a rule on Pods is enough.
+
+2. Apply it and check that it is ready:
+
+   ```bash
+   kubectl apply -f k10-autopilot-zone-key-kyverno.yaml
+   kubectl get mutatingpolicy k10-autopilot-zone-key -o jsonpath='{.status.conditionStatus.ready}{"\n"}'
+   ```
+
+   The second command should print `true`.
+
+3. **Run the export again.** Kasten doesn't retry a failed ExportAction, so start a new export.
+
+### Verify
+
+- The new export should reach `Complete`.
+- While the export runs, the `copy-vol-data-*` pod in `kasten-io` should show key `topology.kubernetes.io/zone`:
+
+  ```bash
+  kubectl -n kasten-io get pod -o json | jq -r '.items[] | select(.metadata.name|startswith("copy-vol-data-")) | "\(.metadata.name) \(.spec.affinity.nodeAffinity|tojson)"'
+  ```
+
+### Scope and behaviour
+
+The scope and limits are the same as for the MutatingAdmissionPolicy above, since the match conditions and patch are identical. In addition:
+
+- With `failurePolicy: Fail`, Kasten copy pods can't be created while the Kyverno admission controller is unavailable. Other pods are not affected by this policy.
+- If Kyverno is removed, or the policy is deleted, exports on Autopilot fail again.
+
+### Remove
+
+```bash
+kubectl delete mutatingpolicy k10-autopilot-zone-key
+```
 
 ## Product fix
 
